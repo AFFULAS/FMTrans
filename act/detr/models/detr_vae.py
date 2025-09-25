@@ -9,6 +9,7 @@ from .backbone import build_backbone
 from .transformer import build_transformer, TransformerEncoder, TransformerEncoderLayer
 
 import numpy as np
+import torch.nn.functional as F
 
 import IPython
 e = IPython.embed
@@ -29,6 +30,167 @@ def get_sinusoid_encoding_table(n_position, d_hid):
     sinusoid_table[:, 1::2] = np.cos(sinusoid_table[:, 1::2])  # dim 2i+1
 
     return torch.FloatTensor(sinusoid_table).unsqueeze(0)
+
+def sample_beta(alpha, beta, bsize, device):
+    gamma1 = torch.empty((bsize,), device=device).uniform_(0, 1).pow(1 / alpha)
+    gamma2 = torch.empty((bsize,), device=device).uniform_(0, 1).pow(1 / beta)
+    return gamma1 / (gamma1 + gamma2)
+
+
+class FM(nn.Module):
+    def __init__(self, backbones, transformer, state_dim, num_queries, camera_names):
+        super().__init__()
+        self.num_queries = num_queries
+        self.camera_names = camera_names
+        self.transformer = transformer
+        # self.encoder = encoder
+        hidden_dim = transformer.d_model
+        self.action_head = nn.Linear(hidden_dim, state_dim)
+        self.is_pad_head = nn.Linear(hidden_dim, 1)
+        self.query_embed = nn.Embedding(num_queries, hidden_dim)
+        self.noise_proj = nn.Linear(state_dim, hidden_dim)
+        self.time_step_proj = nn.Linear(1, hidden_dim)
+        if backbones is not None:
+            self.input_proj = nn.Conv2d(backbones[0].num_channels, hidden_dim, kernel_size=1)
+            self.backbones = nn.ModuleList(backbones)
+            self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
+        else:
+            # input_dim = 14 + 7 # robot_state + env_state
+            self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
+            self.input_proj_env_state = nn.Linear(7, hidden_dim)
+            self.pos = torch.nn.Embedding(2, hidden_dim)
+            self.backbones = None
+
+        self.additional_pos_embed = nn.Embedding(num_queries+2, hidden_dim) # learned position embedding for proprio and noise@time
+
+    # def compute_loss(self, actions, v_t):
+    #     batch_shape = actions.shape[0]
+    #     noise = self.noise.unsqueeze(0).repeat(batch_shape, 1, 1).to("cuda:0")
+    #     # beta_dist = torch.distributions.Beta(concentration1=1.5, concentration0=1)
+    #     # time = beta_dist.sample(sample_shape=actions.shape)
+    #     # time = time * 0.999 + 0.001        
+    #     # time_expanded = time[..., None, None]
+    #     # x_t = time_expanded * noise + (1 - time_expanded) * actions
+    #     self.noise_proj = nn.Linear(in_features=512, out_features=8).to("cuda:0")
+    #     noise = self.noise_proj(noise)
+    #     actions = actions.unsqueeze(1).repeat(1, 20, 1).to("cuda:0")
+    #     u_t = noise - actions
+    #     return (v_t - u_t).pow(2).mean()
+    
+    def sample_noise(self, shape, device):
+        noise = torch.normal(
+            mean=0.0,
+            std=1.0,
+            size=shape,
+            dtype=torch.float32,
+            device=device,
+        )
+        return noise
+
+    def sample_time(self, bsize, device):
+        time_beta = sample_beta(1.5, 1.0, bsize, device)
+        time = time_beta * 0.999 + 0.001
+        return time.to(dtype=torch.float32, device=device)
+
+    def forward(self, qpos, image, env_state, actions=None, is_pad=None, noise=None, time=None):
+        """
+        qpos: batch, qpos_dim
+        image: batch, num_cam, channel, height, width
+        env_state: None
+        actions: batch, seq, action_dim
+        """
+        if noise is None:
+            noise = self.sample_noise(actions.shape, actions.device)
+
+        if time is None:
+            time = self.sample_time(actions.shape[0], actions.device)
+
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+        # print(f'actions: {actions.shape}, noise: {noise.shape}, time: {time.shape}, time_expanded: {time_expanded.shape}, x_t: {x_t.shape}, u_t: {u_t.shape}')
+
+        if self.backbones is not None:
+            # Image observation features and position embeddings
+            all_cam_features = []
+            all_cam_pos = []
+            for cam_id, cam_name in enumerate(self.camera_names):
+                features, pos = self.backbones[0](image[:, cam_id]) # HARDCODED
+                features = features[0] # take the last layer feature
+                pos = pos[0]
+                all_cam_features.append(self.input_proj(features))
+                all_cam_pos.append(pos)
+            x_t = self.noise_proj(x_t)
+            time_step = self.time_step_proj(time_expanded)
+            proprio_input = self.input_proj_robot_state(qpos)
+            src = torch.cat(all_cam_features, axis=3)
+            pos = torch.cat(all_cam_pos, axis=3)
+            # print(f'proprio_input: {proprio_input.shape}, src: {src.shape}, pos: {pos.shape}')
+            # print(f"query_embed: {self.query_embed.weight.shape}")
+            hs = self.transformer(src, None, self.query_embed.weight, pos, None, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
+            # print(f'hs: {hs.shape}')    
+            v_t = self.action_head(hs).permute(1, 0, 2)
+            # print(f'v_t: {v_t.shape}')
+            is_pad_hat = self.is_pad_head(hs)
+            losses = F.mse_loss(u_t, v_t, reduction="none")
+        return losses
+    
+    def sample_actions(self, qpos, image, is_pad=None, noise=None, state_dim=8, num_steps=10):
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        bsize = qpos.shape[0]
+        device = qpos.device
+
+        if noise is None:
+            actions_shape = (bsize, self.num_queries, state_dim)
+            noise = self.sample_noise(actions_shape, device)
+
+        if self.backbones is not None:
+            # Image observation features and position embeddings
+            all_cam_features = []
+            all_cam_pos = []
+            for cam_id, cam_name in enumerate(self.camera_names):
+                features, pos = self.backbones[0](image[:, cam_id]) # HARDCODED
+                features = features[0] # take the last layer feature
+                pos = pos[0]
+                all_cam_features.append(self.input_proj(features))
+                all_cam_pos.append(pos)
+            src = torch.cat(all_cam_features, axis=3)
+            pos = torch.cat(all_cam_pos, axis=3)
+            proprio_input = self.input_proj_robot_state(qpos)
+
+        dt = -1.0 / num_steps
+        dt = torch.tensor(dt, dtype=torch.float32, device=device)
+
+        x_t = noise
+        time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        while time >= -dt / 2:
+            time_expanded = time.expand(bsize)        
+            time_expanded = time_expanded[:, None, None]
+            time_step = self.time_step_proj(time_expanded)
+
+            v_t = self.denoise_step(
+                src,
+                pos,
+                proprio_input,
+                x_t,
+                time_step,
+            )
+
+            # Euler step
+            x_t += dt * v_t
+            time += dt
+        return x_t
+
+    def denoise_step(self, src, pos, proprio_input, x_t, time_step):
+        """Apply one denoising step of the noise `x_t` at a given timestep."""
+        x_t = self.noise_proj(x_t)
+
+        hs = self.transformer(src, None, self.query_embed.weight, pos, None, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
+
+        v_t = self.action_head(hs).permute(1, 0, 2)
+        return v_t
+
+
 
 
 class DETRVAE(nn.Module):
@@ -225,6 +387,26 @@ def build_encoder(args):
 
     return encoder
 
+def build_fm_model(args):
+    backbones = []
+    backbone = build_backbone(args)
+    backbones.append(backbone)
+
+    transformer = build_transformer(args)
+
+
+    model = FM(
+        backbones,
+        transformer,
+        state_dim=args.state_dim,
+        num_queries=args.num_queries,
+        camera_names=args.camera_names,
+    )
+
+    n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print("number of parameters: %.2fM" % (n_parameters/1e6,))
+
+    return model
 
 def build(args):
     # state_dim = 8 # TODO hardcode

@@ -12,7 +12,7 @@ from constants import DT
 from constants import PUPPET_GRIPPER_JOINT_OPEN
 from utils import load_data # data functions
 from utils import compute_dict_mean, set_seed, detach_dict # helper functions
-from policy import ACTPolicy, CNNMLPPolicy
+from policy import ACTPolicy, CNNMLPPolicy, FMPolicy
 from visualize_episodes import save_videos
 
 import IPython
@@ -51,7 +51,7 @@ def main(args):
         state_dim =  7
     lr_backbone = 1e-5
     backbone = 'resnet34'
-    if 'ACT' in policy_class: # policy_class == 'ACT':
+    if 'FM' in policy_class: # policy_class == 'ACT':
         enc_layers = 4
         dec_layers = 7
         nheads = 8 
@@ -124,6 +124,8 @@ def main(args):
 def make_policy(policy_class, policy_config):
     if 'ACT' in policy_class: 
         policy = ACTPolicy(policy_config)
+    elif policy_class == "FM":  
+        policy = FMPolicy(policy_config)
     elif policy_class == "CNNMLP":
         policy = CNNMLPPolicy(policy_config)
     else:
@@ -132,6 +134,8 @@ def make_policy(policy_class, policy_config):
 
 def make_optimizer(policy_class, policy):
     if 'ACT' in policy_class:
+        optimizer = policy.configure_optimizers()
+    elif policy_class == "FM":
         optimizer = policy.configure_optimizers()
     elif policy_class == "CNNMLP":
         optimizer = policy.configure_optimizers()
@@ -252,6 +256,27 @@ def eval_bc(config, ckpt_name, save_episode=True, num_verification=50, variation
                         
                     else: 
                         raw_action = all_actions[:, t % query_frequency]
+                
+                elif config['policy_class'] == "FM":
+                    if t % query_frequency == 0:
+                            all_actions = policy(qpos, curr_image) 
+                        
+                    if temporal_agg: # Action Chunking
+                        all_time_actions[[t], t:t+num_queries] = all_actions
+                        actions_for_curr_step = all_time_actions[:, t]
+                        
+                        actions_populated = torch.all(actions_for_curr_step != 0, axis=1)
+                        actions_for_curr_step = actions_for_curr_step[actions_populated]
+                        k = 0.01
+                        exp_weights = np.exp(-k * np.arange(len(actions_for_curr_step)))
+                        exp_weights = exp_weights / exp_weights.sum() 
+                        exp_weights = torch.from_numpy(exp_weights).cuda().unsqueeze(dim=1)
+                        
+                        raw_action = (actions_for_curr_step * exp_weights).sum(dim=0, keepdim=True)
+                        
+                    else: 
+                        raw_action = all_actions[:, t % query_frequency]
+                        
                         
                 elif config['policy_class'] == "CNNMLP":
                     raw_action = policy(qpos, curr_image) 
@@ -311,6 +336,7 @@ def eval_bc(config, ckpt_name, save_episode=True, num_verification=50, variation
 
 def forward_pass(data, policy):
     image_data, qpos_data, action_data, is_pad = data
+    # print(f'{image_data.shape=}, {qpos_data.shape=}, {action_data.shape=}, {is_pad.shape=}')
     image_data, qpos_data, action_data, is_pad = image_data.cuda(), qpos_data.cuda(), action_data.cuda(), is_pad.cuda()
     return policy(qpos_data, image_data, action_data, is_pad) # TODO remove None
 

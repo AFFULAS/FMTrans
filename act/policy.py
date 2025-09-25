@@ -2,9 +2,34 @@ import torch.nn as nn
 from torch.nn import functional as F
 import torchvision.transforms as transforms
 
-from detr.main import build_ACT_model_and_optimizer, build_CNNMLP_model_and_optimizer
+from detr.main import build_ACT_model_and_optimizer, build_CNNMLP_model_and_optimizer, build_FM_model_and_optimizer
 import IPython
 e = IPython.embed
+
+class FMPolicy(nn.Module):
+    def __init__(self, args_override):
+        super().__init__()
+        model, optimizer = build_FM_model_and_optimizer(args_override)
+        self.model = model # FM decoder
+        self.optimizer = optimizer
+
+    def __call__(self, qpos, image, actions=None, is_pad=None):
+        env_state = None
+        normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                         std=[0.229, 0.224, 0.225])
+        image = normalize(image)
+        if actions is not None: # training time
+            losses = self.model.forward(qpos, image, env_state, actions, is_pad).mean()
+            loss_dict = dict()
+            loss_dict['loss'] = losses
+            # print(f'losses: {losses.shape}')
+            return loss_dict
+        else: # inference time
+            a_hat= self.model.sample_actions(qpos, image, env_state) # no action, sample from prior
+            return a_hat
+    def configure_optimizers(self):
+        return self.optimizer
+
 
 class ACTPolicy(nn.Module):
     def __init__(self, args_override):

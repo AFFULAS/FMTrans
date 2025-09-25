@@ -31,7 +31,7 @@ from rlbench.backend import utils
 import time
 
 
-os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = os.path.expanduser('~/COPPELIASIM')
+os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = os.path.expanduser('~/workspace/COPPELIASIM')
 
 FLAGS = flags.FLAGS
 

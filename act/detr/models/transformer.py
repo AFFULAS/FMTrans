@@ -46,21 +46,26 @@ class Transformer(nn.Module):
             if p.dim() > 1:
                 nn.init.xavier_uniform_(p)
 
-    def forward(self, src, mask, query_embed, pos_embed, latent_input=None, proprio_input=None, additional_pos_embed=None):
+    def forward(self, src, mask, query_embed, pos_embed, latent_input=None, proprio_input=None, additional_pos_embed=None, noise=None, time_step=None):
         # TODO flatten only when input has H and W
         if len(src.shape) == 4: # has H and W
             # flatten NxCxHxW to HWxNxC
             bs, c, h, w = src.shape
             src = src.flatten(2).permute(2, 0, 1)
+            noise = noise.permute(1, 0, 2)
+            time_step = time_step.permute(1, 0, 2)
             pos_embed = pos_embed.flatten(2).permute(2, 0, 1).repeat(1, bs, 1)
             query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
             # mask = mask.flatten(1)
-
+            # print(f'flattened input: {src.shape}, {pos_embed.shape}, {query_embed.shape}, {noise.shape}, {time_step.shape}')
             additional_pos_embed = additional_pos_embed.unsqueeze(1).repeat(1, bs, 1) # seq, bs, dim
+            # print(f'additional_pos_embed: {additional_pos_embed.shape}')
             pos_embed = torch.cat([additional_pos_embed, pos_embed], axis=0)
 
-            addition_input = torch.stack([latent_input, proprio_input], axis=0)
-            src = torch.cat([addition_input, src], axis=0)
+            # addition_input = torch.stack([latent_input, proprio_input], axis=0)
+            proprio_input = proprio_input.unsqueeze(0)
+            src = torch.cat([proprio_input, src, time_step, noise], axis=0)
+            # print(f'input: {src.shape}')
         else:
             assert len(src.shape) == 3
             # flatten NxHWxC to HWxNxC
@@ -70,10 +75,11 @@ class Transformer(nn.Module):
             query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
 
         tgt = torch.zeros_like(query_embed)
+        # print(f'src: {src.shape}, pos_embed: {pos_embed.shape}, query_embed: {query_embed.shape}, tgt: {tgt.shape}')
         memory = self.encoder(src, src_key_padding_mask=mask, pos=pos_embed)
         hs = self.decoder(tgt, memory, memory_key_padding_mask=mask,
                           pos=pos_embed, query_pos=query_embed)
-        hs = hs.transpose(1, 2)
+        # print(f'hs: {hs.shape}')
         return hs
 
 class TransformerEncoder(nn.Module):
