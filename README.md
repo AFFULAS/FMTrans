@@ -139,9 +139,9 @@ In addition, we recommend the use of hdf5 visualization web tools [myhdf5](https
 python3 act/imitate_episodes_rlbench.py \
 --task_name sorting_program5 \
 --ckpt_dir Trainings/sorting_program5 \
---policy_class ACT --kl_weight 10 --chunk_size 20 --hidden_dim 512 --batch_size 8 --dim_feedforward 3200 \
+--policy_class FM --kl_weight 10 --chunk_size 20 --hidden_dim 512 --batch_size 8 --dim_feedforward 3200 \
 --num_epochs 2000  --lr 1e-5 \
---seed 0 --robot sawyer 
+--seed 0 --robot panda 
 
 # infrence
 python3 act/imitate_episodes_rlbench.py \
@@ -149,7 +149,7 @@ python3 act/imitate_episodes_rlbench.py \
 --ckpt_dir Trainings/sorting_program5 \
 --policy_class FM --kl_weight 10 --chunk_size 20 --hidden_dim 512 --batch_size 8 --dim_feedforward 3200 \
 --num_epochs 2000  --lr 1e-5 --temporal_agg \
---seed 0 --eval --onscreen_render --robot sawyer 
+--seed 0 --eval --onscreen_render --robot panda 
 ```
 Under normal conditions, after 2000 epochs, the Sawyer can achieve a **success rate of 56%** for the `sorting_program5` task.
 
