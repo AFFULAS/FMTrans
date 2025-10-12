@@ -12,17 +12,19 @@ class FMPolicy(nn.Module):
         model, optimizer = build_FM_model_and_optimizer(args_override)
         self.model = model # FM decoder
         self.optimizer = optimizer
-
+        self.kl_weight = args_override['kl_weight']
+        print(f'KL Weight {self.kl_weight}')
     def __call__(self, qpos, image, actions=None, is_pad=None):
         env_state = None
         normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                          std=[0.229, 0.224, 0.225])
         image = normalize(image)
         if actions is not None: # training time
-            losses = self.model.forward(qpos, image, env_state, actions, is_pad).mean()
+            floss, kloss = self.model.forward(qpos, image, env_state, actions, is_pad)
             loss_dict = dict()
-            loss_dict['loss'] = losses
-            # print(f'losses: {losses.shape}')
+            loss_dict['floss'] = floss
+            loss_dict['kloss'] = kloss
+            loss_dict['loss'] = loss_dict['floss'] + loss_dict['kloss'] * self.kl_weight
             return loss_dict
         else: # inference time
             a_hat= self.model.sample_actions(qpos, image, env_state) # no action, sample from prior

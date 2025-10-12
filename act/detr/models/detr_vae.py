@@ -36,14 +36,29 @@ def sample_beta(alpha, beta, bsize, device):
     gamma2 = torch.empty((bsize,), device=device).uniform_(0, 1).pow(1 / beta)
     return gamma1 / (gamma1 + gamma2)
 
+def kl_divergence(mu, logvar):
+    batch_size = mu.size(0)
+    assert batch_size != 0
+    if mu.data.ndimension() == 4:
+        mu = mu.view(mu.size(0), mu.size(1))
+    if logvar.data.ndimension() == 4:
+        logvar = logvar.view(logvar.size(0), logvar.size(1))
+
+    klds = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
+    total_kld = klds.sum(1).mean(0, True)
+    dimension_wise_kld = klds.mean(0)
+    mean_kld = klds.mean(1).mean(0, True)
+
+    return total_kld, dimension_wise_kld, mean_kld
+
 
 class FM(nn.Module):
-    def __init__(self, backbones, transformer, state_dim, num_queries, camera_names):
+    def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names):
         super().__init__()
         self.num_queries = num_queries
         self.camera_names = camera_names
         self.transformer = transformer
-        # self.encoder = encoder
+        self.encoder = encoder
         hidden_dim = transformer.d_model
         self.action_head = nn.Linear(hidden_dim, state_dim)
         self.is_pad_head = nn.Linear(hidden_dim, 1)
@@ -61,22 +76,18 @@ class FM(nn.Module):
             self.pos = torch.nn.Embedding(2, hidden_dim)
             self.backbones = None
 
-        self.additional_pos_embed = nn.Embedding(num_queries+2, hidden_dim) # learned position embedding for proprio and noise@time
+        self.additional_pos_embed = nn.Embedding(num_queries+2+1, hidden_dim) # learned position embedding for proprio and noise@time
 
-    # def compute_loss(self, actions, v_t):
-    #     batch_shape = actions.shape[0]
-    #     noise = self.noise.unsqueeze(0).repeat(batch_shape, 1, 1).to("cuda:0")
-    #     # beta_dist = torch.distributions.Beta(concentration1=1.5, concentration0=1)
-    #     # time = beta_dist.sample(sample_shape=actions.shape)
-    #     # time = time * 0.999 + 0.001        
-    #     # time_expanded = time[..., None, None]
-    #     # x_t = time_expanded * noise + (1 - time_expanded) * actions
-    #     self.noise_proj = nn.Linear(in_features=512, out_features=8).to("cuda:0")
-    #     noise = self.noise_proj(noise)
-    #     actions = actions.unsqueeze(1).repeat(1, 20, 1).to("cuda:0")
-    #     u_t = noise - actions
-    #     return (v_t - u_t).pow(2).mean()
-    
+        self.latent_dim = 32 # final size of latent z # TODO tune
+        self.cls_embed = nn.Embedding(1, hidden_dim) # extra cls token embedding
+        self.encoder_action_proj = nn.Linear(state_dim, hidden_dim) # project action to embedding
+        self.encoder_joint_proj = nn.Linear(state_dim, hidden_dim)  # project qpos to embedding
+        self.latent_proj = nn.Linear(hidden_dim, self.latent_dim*2) # project hidden state to latent std, var
+        self.register_buffer('pos_table', get_sinusoid_encoding_table(1+1+num_queries, hidden_dim)) # [CLS], qpos, a_seq
+
+        self.latent_out_proj = nn.Linear(self.latent_dim, hidden_dim) # project latent sample to embedding
+
+   
     def sample_noise(self, shape, device):
         noise = torch.normal(
             mean=0.0,
@@ -99,6 +110,38 @@ class FM(nn.Module):
         env_state: None
         actions: batch, seq, action_dim
         """
+        is_training = actions is not None # train or val
+        bs, _ = qpos.shape
+        ### Obtain latent z from action sequence
+        if is_training:
+            # project action sequence to embedding dim, and concat with a CLS token
+            action_embed = self.encoder_action_proj(actions) # (bs, seq, hidden_dim)
+            qpos_embed = self.encoder_joint_proj(qpos)  # (bs, hidden_dim)
+            qpos_embed = torch.unsqueeze(qpos_embed, axis=1)  # (bs, 1, hidden_dim)
+            cls_embed = self.cls_embed.weight # (1, hidden_dim)
+            cls_embed = torch.unsqueeze(cls_embed, axis=0).repeat(bs, 1, 1) # (bs, 1, hidden_dim)
+            encoder_input = torch.cat([cls_embed, qpos_embed, action_embed], axis=1) # (bs, seq+1, hidden_dim)
+            encoder_input = encoder_input.permute(1, 0, 2) # (seq+1, bs, hidden_dim)
+            # do not mask cls token
+            cls_joint_is_pad = torch.full((bs, 2), False).to(qpos.device) # False: not a padding
+            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+1)
+            # obtain position embedding
+            pos_embed = self.pos_table.clone().detach()
+            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+1, 1, hidden_dim)
+            # query model
+            encoder_output = self.encoder(encoder_input, pos=pos_embed, src_key_padding_mask=is_pad)
+            encoder_output = encoder_output[0] # take cls output only
+            latent_info = self.latent_proj(encoder_output)
+            mu = latent_info[:, :self.latent_dim]
+            logvar = latent_info[:, self.latent_dim:]
+            latent_sample = reparametrize(mu, logvar)
+            latent_input = self.latent_out_proj(latent_sample)
+        else:
+            mu = logvar = None
+            latent_sample = torch.zeros([bs, self.latent_dim], dtype=torch.float32).to(qpos.device)
+            latent_input = self.latent_out_proj(latent_sample)
+
+
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
@@ -108,7 +151,6 @@ class FM(nn.Module):
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
-        # print(f'actions: {actions.shape}, noise: {noise.shape}, time: {time.shape}, time_expanded: {time_expanded.shape}, x_t: {x_t.shape}, u_t: {u_t.shape}')
 
         if self.backbones is not None:
             # Image observation features and position embeddings
@@ -125,15 +167,13 @@ class FM(nn.Module):
             proprio_input = self.input_proj_robot_state(qpos)
             src = torch.cat(all_cam_features, axis=3)
             pos = torch.cat(all_cam_pos, axis=3)
-            # print(f'proprio_input: {proprio_input.shape}, src: {src.shape}, pos: {pos.shape}')
-            # print(f"query_embed: {self.query_embed.weight.shape}")
-            hs = self.transformer(src, None, self.query_embed.weight, pos, None, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
-            # print(f'hs: {hs.shape}')    
+            hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
             v_t = self.action_head(hs).permute(1, 0, 2)
-            # print(f'v_t: {v_t.shape}')
             is_pad_hat = self.is_pad_head(hs)
-            losses = F.mse_loss(u_t, v_t, reduction="none")
-        return losses
+            floss = F.mse_loss(u_t, v_t, reduction="none")
+            total_kld, dim_wise_kld, mean_kld = kl_divergence(mu, logvar)
+            kloss = total_kld[0]
+        return floss.mean(), kloss
     
     def sample_actions(self, qpos, image, is_pad=None, noise=None, state_dim=8, num_steps=10):
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
@@ -174,6 +214,7 @@ class FM(nn.Module):
                 proprio_input,
                 x_t,
                 time_step,
+                qpos
             )
 
             # Euler step
@@ -181,11 +222,15 @@ class FM(nn.Module):
             time += dt
         return x_t
 
-    def denoise_step(self, src, pos, proprio_input, x_t, time_step):
+    def denoise_step(self, src, pos, proprio_input, x_t, time_step, qpos):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
+        bs, _ = qpos.shape
+        latent_sample = torch.zeros([bs, self.latent_dim], dtype=torch.float32).to(qpos.device)
+        latent_input = self.latent_out_proj(latent_sample)
+
         x_t = self.noise_proj(x_t)
 
-        hs = self.transformer(src, None, self.query_embed.weight, pos, None, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
+        hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input, self.additional_pos_embed.weight, x_t, time_step)[-1]
 
         v_t = self.action_head(hs).permute(1, 0, 2)
         return v_t
@@ -393,11 +438,13 @@ def build_fm_model(args):
     backbones.append(backbone)
 
     transformer = build_transformer(args)
+    encoder = build_encoder(args)
 
 
     model = FM(
         backbones,
         transformer,
+        encoder,
         state_dim=args.state_dim,
         num_queries=args.num_queries,
         camera_names=args.camera_names,

@@ -63,8 +63,9 @@ class Transformer(nn.Module):
             pos_embed = torch.cat([additional_pos_embed, pos_embed], axis=0)
 
             # addition_input = torch.stack([latent_input, proprio_input], axis=0)
+            latent_input = latent_input.unsqueeze(0)
             proprio_input = proprio_input.unsqueeze(0)
-            src = torch.cat([proprio_input, src, time_step, noise], axis=0)
+            src = torch.cat([latent_input, proprio_input, src, time_step, noise], axis=0)
             # print(f'input: {src.shape}')
         else:
             assert len(src.shape) == 3
